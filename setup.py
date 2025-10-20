@@ -9,9 +9,9 @@ from lucrum_ats_hr import __version__ as version
 setup(
 	name="lucrum_ats_hr",
 	version=version,
-	description="Correction to",
+	description="correction toll shift wise",
 	author="usman",
-	author_email="1999usmanamjad@gmail.cpom",
+	author_email="1999usmanamjad@gmail.com",
 	packages=find_packages(),
 	zip_safe=False,
 	include_package_data=True,

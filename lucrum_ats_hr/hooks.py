@@ -3,8 +3,8 @@ from . import __version__ as app_version
 app_name = "lucrum_ats_hr"
 app_title = "Lucrum Ats Hr"
 app_publisher = "usman"
-app_description = "Correction to"
-app_email = "1999usmanamjad@gmail.cpom"
+app_description = "correction toll shift wise"
+app_email = "1999usmanamjad@gmail.com"
 app_license = "MIT"
 
 # Includes in <head>
