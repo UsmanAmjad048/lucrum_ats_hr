@@ -1,0 +1,18 @@
+include MANIFEST.in
+include requirements.txt
+include *.json
+include *.md
+include *.py
+include *.txt
+recursive-include lucrum_ats_hr *.css
+recursive-include lucrum_ats_hr *.csv
+recursive-include lucrum_ats_hr *.html
+recursive-include lucrum_ats_hr *.ico
+recursive-include lucrum_ats_hr *.js
+recursive-include lucrum_ats_hr *.json
+recursive-include lucrum_ats_hr *.md
+recursive-include lucrum_ats_hr *.png
+recursive-include lucrum_ats_hr *.py
+recursive-include lucrum_ats_hr *.svg
+recursive-include lucrum_ats_hr *.txt
+recursive-exclude lucrum_ats_hr *.pyc
