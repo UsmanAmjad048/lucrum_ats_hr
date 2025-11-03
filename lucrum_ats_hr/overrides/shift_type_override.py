@@ -29,6 +29,180 @@ class ShiftTypeOverride(ShiftType):
 	def __init__(self, *args, **kwargs):
 		super(ShiftType, self).__init__(*args, **kwargs)
 
+
+	# ============================================================================
+	# IMPROVED SHIFT TYPE CORRECTION METHOD
+	# ============================================================================
+
+	def correct_attendance_improved(self, last_sync_of_checkin=None, days=4, from_date=None, to_date=None):
+		"""
+		Improved attendance correction that properly handles:
+		1. Shift assignments for specific dates
+		2. Employee default shifts when no assignment
+		3. Night shift vs day shift timing logic
+		4. Proper date-wise checkin filtering
+		5. Marks ABSENT when no checkins found
+		6. Respects begin_check_in_before and allow_check_out_after buffers
+		"""
+		ducky.log_error(f"=== Starting Improved Correction for Shift: {self.name} ===")
+		
+		# ===== STEP 1: Determine Date Range =====
+		if from_date and to_date:
+			start_date = getdate(from_date)
+			end_date = getdate(to_date)
+		elif from_date:
+			start_date = getdate(from_date)
+			end_date = start_date + datetime.timedelta(days=days)
+		elif last_sync_of_checkin:
+			end_date = getdate(last_sync_of_checkin)
+			start_date = end_date - datetime.timedelta(days=days)
+		else:
+			end_date = datetime.date.today()
+			start_date = end_date - datetime.timedelta(days=days)
+		
+		ducky.log_error(f"Date Range: {start_date} to {end_date}")
+		
+		# ===== STEP 2: Get Shift Properties =====
+		is_night_shift = self.is_night_shift if hasattr(self, 'is_night_shift') else False
+		shift_start_time = get_time(self.start_time)
+		shift_end_time = get_time(self.end_time)
+		
+		# Get buffer times (in minutes)
+		begin_buffer = getattr(self, 'begin_check_in_before_shift_start_time', 0) or 0
+		end_buffer = getattr(self, 'allow_check_out_after_shift_end_time', 0) or 0
+		
+		ducky.log_error(f"Shift Type: {'NIGHT' if is_night_shift else 'DAY'}")
+		ducky.log_error(f"Shift Timing: {shift_start_time} to {shift_end_time}")
+		ducky.log_error(f"Buffers: Start -{begin_buffer}min, End +{end_buffer}min")
+		
+		# ===== STEP 3: Fetch All Relevant Checkins =====
+		checkin_start_datetime = datetime.datetime.combine(start_date, datetime.time.min)
+		if is_night_shift:
+			# Adjust for begin buffer
+			checkin_start_datetime = datetime.datetime.combine(start_date, shift_start_time) - datetime.timedelta(minutes=begin_buffer)
+			# Adjust for end buffer
+			checkin_end_datetime = datetime.datetime.combine(
+				end_date + datetime.timedelta(days=1), 
+				shift_end_time
+			) + datetime.timedelta(minutes=end_buffer)
+		else:
+			checkin_end_datetime = datetime.datetime.combine(
+				end_date + datetime.timedelta(days=1), 
+				datetime.time.max
+			)
+		
+		ducky.log_error(f"Fetching checkins from {checkin_start_datetime} to {checkin_end_datetime}")
+		
+		all_checkins = ducky.get_all(
+			"Employee Checkin",
+			fields=[
+				"name", "employee", "log_type", "time", "shift",
+				"shift_start", "shift_end", "shift_actual_start", "shift_actual_end",
+				"device_id", "skip_auto_attendance", "attendance"
+			],
+			filters={
+				"time": ("between", [checkin_start_datetime, checkin_end_datetime]),
+				"skip_auto_attendance": 0
+			},
+			order_by="employee, time"
+		)
+		
+		ducky.log_error(f"Total checkins fetched: {len(all_checkins)}")
+		
+		# ===== STEP 4: Get All Employees with This Shift =====
+		# Get employees who have this shift assigned OR as default shift
+		employees_to_process = get_employees_for_shift(self.name, start_date, end_date)
+		ducky.log_error(f"Total employees to process: {len(employees_to_process)}")
+		
+		# ===== STEP 5: Group Checkins by Employee =====
+		from itertools import groupby
+		checkins_by_employee = {}
+		for emp_id, emp_checkins in groupby(all_checkins, key=lambda x: x['employee']):
+			checkins_by_employee[emp_id] = list(emp_checkins)
+		
+		processed_count = 0
+		error_count = 0
+		
+		# ===== STEP 6: Process Each Employee =====
+		for employee_id in employees_to_process:
+			emp_checkins_list = checkins_by_employee.get(employee_id, [])
+			
+			try:
+				# Process Each Date for This Employee
+				current_date = start_date
+				while current_date <= end_date:
+					
+					# Check if employee has shift assignment for this date
+					shift_assignment = get_employee_shift_for_date(employee_id, current_date)
+					
+					# Determine which shift applies to this date
+					if shift_assignment and shift_assignment.get('shift_type'):
+						assigned_shift_name = shift_assignment['shift_type']['name']
+						assigned_shift = shift_assignment['shift_type']
+					else:
+						# Use employee's default shift
+						assigned_shift_name = ducky.db.get_value("Employee", employee_id, "default_shift")
+						if not assigned_shift_name:
+							current_date += datetime.timedelta(days=1)
+							continue
+						assigned_shift = ducky.get_cached_doc('Shift Type', assigned_shift_name)
+					
+					# Only process if this shift matches the correction shift
+					if assigned_shift_name != self.name:
+						current_date += datetime.timedelta(days=1)
+						continue
+					
+					# Get shift timing details with buffers
+					assigned_is_night = getattr(assigned_shift, 'is_night_shift', False)
+					assigned_start_time = get_time(assigned_shift.start_time)
+					assigned_end_time = get_time(assigned_shift.end_time)
+					assigned_begin_buffer = getattr(assigned_shift, 'begin_check_in_before_shift_start_time', 0) or 0
+					assigned_end_buffer = getattr(assigned_shift, 'allow_check_out_after_shift_end_time', 0) or 0
+					
+					# Filter Checkins for This Specific Date & Shift
+					date_checkins = filter_checkins_for_date_and_shift(
+						emp_checkins_list,
+						current_date,
+						assigned_start_time,
+						assigned_end_time,
+						assigned_is_night,
+						assigned_begin_buffer,
+						assigned_end_buffer
+					)
+					
+					# IMPORTANT: Process even if no checkins (mark Absent)
+					if date_checkins:
+						ducky.log_error(f"Employee: {employee_id}, Date: {current_date}, Checkins: {len(date_checkins)}")
+					else:
+						ducky.log_error(f"Employee: {employee_id}, Date: {current_date}, NO CHECKINS - Marking Absent")
+					
+					# Calculate Attendance (will return Absent if no checkins)
+					attendance_result = calculate_attendance_for_shift(
+						date_checkins,
+						assigned_shift,
+						current_date
+					)
+					
+					# Mark/Update Attendance
+					mark_or_update_attendance(
+						employee_id,
+						current_date,
+						attendance_result,
+						date_checkins,
+						assigned_shift_name
+					)
+					
+					processed_count += 1
+					current_date += datetime.timedelta(days=1)
+					
+			except Exception as emp_error:
+				ducky.log_error(f"Error processing employee {employee_id}: {str(emp_error)}")
+				error_count += 1
+		
+		ducky.log_error(f"=== Correction Complete: Processed {processed_count}, Errors: {error_count} ===")
+		ducky.db.commit()
+
+
 	def validate(self):
 		if self.working_hours_threshold_for_short_day:
 			if self.working_hours_threshold_for_half_day and self.working_hours_threshold_for_half_day < self.working_hours_threshold_for_short_day:
@@ -899,3 +1073,265 @@ def add_error_attendance_in_checkins(log_names: list):
 		.set("error_in_attendance", 1)
 		.where(EmployeeCheckin.name.isin(log_names))
 	).run()
+
+
+
+def get_employees_for_shift(shift_name, start_date, end_date):
+    """Get all employees who have this shift (assigned or default)"""
+    employees = set()
+    
+    # 1. Get employees with this as default shift
+    default_shift_employees = ducky.db.get_all(
+        "Employee",
+        filters={"default_shift": shift_name, "status": "Active"},
+        pluck="name"
+    )
+    employees.update(default_shift_employees)
+    
+    # 2. Get employees with shift assignments in this date range
+    assigned_employees = ducky.db.sql("""
+        SELECT DISTINCT employee
+        FROM `tabShift Assignment`
+        WHERE shift_type = %(shift)s
+        AND docstatus = 1
+        AND (
+            (start_date <= %(end_date)s AND (end_date IS NULL OR end_date >= %(start_date)s))
+        )
+    """, {'shift': shift_name, 'start_date': start_date, 'end_date': end_date}, as_dict=True)
+    
+    employees.update([emp['employee'] for emp in assigned_employees])
+    
+    return list(employees)
+
+
+def get_employee_shift_for_date(employee, for_date):
+    """Get shift assignment for a specific date"""
+    try:
+        timestamp = datetime.datetime.combine(for_date, datetime.time(12, 0))
+        return get_employee_shift(employee, timestamp, consider_default_shift=False)
+    except:
+        return None
+
+
+def filter_checkins_for_date_and_shift(checkins, shift_date, shift_start_time, shift_end_time, 
+                                       is_night_shift, begin_buffer_minutes=0, end_buffer_minutes=0):
+    """
+    Filter checkins that belong to a specific shift date.
+    Now includes begin_check_in_before and allow_check_out_after buffers.
+    
+    For DAY shift (e.g., 7 AM - 7 PM with 60min before, 60min after):
+        - Effective timing: 6 AM - 8 PM
+        - Include checkins from shift_date between 6 AM and 8 PM
+    
+    For NIGHT shift (e.g., 7 PM - 6 AM with 60min before, 60min after):
+        - Effective timing: 6 PM (shift_date) - 7 AM (next day)
+        - Include checkins from shift_date >= 6 PM
+        - Include checkins from next day <= 7 AM
+    """
+    filtered = []
+    
+    # Calculate effective start and end times with buffers
+    effective_start_time = (datetime.datetime.combine(datetime.date.min, shift_start_time) - 
+                           datetime.timedelta(minutes=begin_buffer_minutes)).time()
+    effective_end_time = (datetime.datetime.combine(datetime.date.min, shift_end_time) + 
+                         datetime.timedelta(minutes=end_buffer_minutes)).time()
+    
+    for checkin in checkins:
+        checkin_datetime = get_datetime(checkin['time'])
+        checkin_date = checkin_datetime.date()
+        checkin_time = get_time(checkin_datetime)
+        
+        if is_night_shift:
+            # Night shift: Evening of shift_date OR morning of next day (with buffers)
+            if checkin_date == shift_date and checkin_time >= effective_start_time:
+                filtered.append(checkin)
+            elif checkin_date == (shift_date + datetime.timedelta(days=1)) and checkin_time <= effective_end_time:
+                filtered.append(checkin)
+        else:
+            # Day shift: Only on shift_date within effective hours
+            if checkin_date == shift_date:
+                if effective_start_time <= effective_end_time:
+                    # Normal case: effective times don't cross midnight
+                    if effective_start_time <= checkin_time <= effective_end_time:
+                        filtered.append(checkin)
+                else:
+                    # Edge case: effective times cross midnight (rare but possible)
+                    if checkin_time >= effective_start_time or checkin_time <= effective_end_time:
+                        filtered.append(checkin)
+    
+    return filtered
+
+
+def calculate_attendance_for_shift(checkins, shift_doc, attendance_date):
+    """Calculate attendance status and working hours"""
+    if not checkins:
+        # NO CHECKINS = ABSENT
+        return {
+            'status': 'Absent',
+            'working_hours': 0,
+            'late_entry': False,
+            'early_exit': False,
+            'in_time': None,
+            'out_time': None
+        }
+    
+    # Sort checkins by time
+    sorted_checkins = sorted(checkins, key=lambda x: get_datetime(x['time']))
+    
+    # Get first and last checkin
+    in_time = get_datetime(sorted_checkins[0]['time'])
+    out_time = get_datetime(sorted_checkins[-1]['time'])
+    
+    # Calculate working hours
+    time_diff_seconds = (out_time - in_time).total_seconds()
+    total_hours = round(time_diff_seconds / 3600, 2)
+    
+    # Ensure reasonable hours
+    if total_hours < 0:
+        total_hours = 0
+    elif total_hours > 24:
+        total_hours = 24
+    
+    # Check late entry and early exit
+    late_entry = False
+    early_exit = False
+    
+    shift_start_time = get_time(shift_doc.start_time)
+    shift_end_time = get_time(shift_doc.end_time)
+    
+    # Build shift start/end datetime
+    is_night_shift = getattr(shift_doc, 'is_night_shift', False)
+    
+    if is_night_shift:
+        shift_start_dt = datetime.datetime.combine(attendance_date, shift_start_time)
+        shift_end_dt = datetime.datetime.combine(
+            attendance_date + datetime.timedelta(days=1), 
+            shift_end_time
+        )
+    else:
+        shift_start_dt = datetime.datetime.combine(attendance_date, shift_start_time)
+        shift_end_dt = datetime.datetime.combine(attendance_date, shift_end_time)
+    
+    # Check late entry
+    if hasattr(shift_doc, 'enable_entry_grace_period') and shift_doc.enable_entry_grace_period:
+        grace_period = shift_doc.late_entry_grace_period or 0
+        if in_time > shift_start_dt + datetime.timedelta(minutes=grace_period):
+            late_entry = True
+    
+    # Check early exit
+    if hasattr(shift_doc, 'enable_exit_grace_period') and shift_doc.enable_exit_grace_period:
+        grace_period = shift_doc.early_exit_grace_period or 0
+        if out_time < shift_end_dt - datetime.timedelta(minutes=grace_period):
+            early_exit = True
+    
+    # Determine status based on working hours
+    status = "Present"
+    
+    if hasattr(shift_doc, 'working_hours_threshold_for_absent') and shift_doc.working_hours_threshold_for_absent:
+        if total_hours < shift_doc.working_hours_threshold_for_absent:
+            status = "Absent"
+    
+    if hasattr(shift_doc, 'working_hours_threshold_for_short_day') and shift_doc.working_hours_threshold_for_short_day:
+        if total_hours < shift_doc.working_hours_threshold_for_short_day and status != "Absent":
+            status = "Short Day"
+    
+    if hasattr(shift_doc, 'working_hours_threshold_for_half_day') and shift_doc.working_hours_threshold_for_half_day:
+        if total_hours < shift_doc.working_hours_threshold_for_half_day and status not in ["Absent", "Short Day"]:
+            status = "Half Day"
+    
+    if hasattr(shift_doc, 'working_hours_threshold_for_partially_present_day') and shift_doc.working_hours_threshold_for_partially_present_day:
+        if total_hours < shift_doc.working_hours_threshold_for_partially_present_day and status not in ["Absent", "Short Day", "Half Day"]:
+            status = "Partially Present"
+    
+    return {
+        'status': status,
+        'working_hours': total_hours,
+        'late_entry': late_entry,
+        'early_exit': early_exit,
+        'in_time': in_time,
+        'out_time': out_time
+    }
+
+
+def mark_or_update_attendance(employee, attendance_date, attendance_result, checkins, shift_name):
+    """Mark or update attendance record"""
+    try:
+        # Check if attendance already exists
+        existing_attendance = ducky.db.get_value(
+            'Attendance',
+            {
+                'employee': employee,
+                'attendance_date': attendance_date,
+                'docstatus': 1
+            },
+            ['name', 'status', 'working_hours'],
+            as_dict=True
+        )
+        
+        checkin_names = [c['name'] for c in checkins] if checkins else []
+        
+        if existing_attendance:
+            # Update existing attendance if status changed
+            if (existing_attendance.status != attendance_result['status'] and 
+                existing_attendance.status not in ['On Leave', 'Work From Home']):
+                
+                # Direct delete from database (bypass cancel)
+                ducky.db.sql("DELETE FROM `tabAttendance` WHERE name = %s", (existing_attendance.name,))
+                ducky.db.commit()
+                
+                # Create new attendance
+                create_new_attendance(
+                    employee, attendance_date, attendance_result, shift_name, checkin_names
+                )
+            else:
+                # Just update checkin links (if any checkins exist)
+                if checkin_names:
+                    update_checkin_links(existing_attendance.name, checkin_names)
+        else:
+            # Create new attendance (even if Absent with no checkins)
+            create_new_attendance(
+                employee, attendance_date, attendance_result, shift_name, checkin_names
+            )
+            
+    except Exception as e:
+        ducky.log_error(f"Error marking attendance for {employee} on {attendance_date}: {str(e)}")
+        raise
+
+
+def create_new_attendance(employee, attendance_date, attendance_result, shift_name, checkin_names):
+    """Create new attendance record"""
+    employee_doc = ducky.get_cached_doc('Employee', employee)
+    
+    att_doc = ducky.get_doc({
+        'doctype': 'Attendance',
+        'employee': employee,
+        'attendance_date': attendance_date,
+        'status': attendance_result['status'],
+        'working_hours': attendance_result['working_hours'],
+        'late_entry': attendance_result['late_entry'],
+        'early_exit': attendance_result['early_exit'],
+        'in_time': attendance_result['in_time'],
+        'out_time': attendance_result['out_time'],
+        'shift': shift_name,
+        'company': employee_doc.company
+    })
+    
+    att_doc.insert(ignore_permissions=True)
+    att_doc.submit()
+    
+    # Link checkins (if any exist)
+    if checkin_names:
+        update_checkin_links(att_doc.name, checkin_names)
+
+
+def update_checkin_links(attendance_name, checkin_names):
+    """Update checkin records with attendance link"""
+    if checkin_names:
+        ducky.db.sql(
+            """UPDATE `tabEmployee Checkin`
+            SET attendance = %s, skip_auto_attendance = 0
+            WHERE name IN ({})""".format(','.join(['%s'] * len(checkin_names))),
+            [attendance_name] + list(checkin_names)
+        )
+        ducky.db.commit()
+
